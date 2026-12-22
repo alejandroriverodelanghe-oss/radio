@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Radio cifrada</title>
+<style>
+:root{--bg:#a9b89a;--ink:#1d2a1b}
+@media(prefers-color-scheme:dark){:root{--bg:#10190f;--ink:#9fce8a}}
+*{box-sizing:border-box;margin:0;font:16px/1.4 ui-monospace,"Courier New",monospace}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);display:flex;flex-direction:column;max-width:520px;margin:auto;padding:8px;gap:8px}
+button,input,textarea{background:none;color:inherit;border:2px solid var(--ink);border-radius:0;padding:8px}
+button:active{background:var(--ink);color:var(--bg)}
+:focus-visible{outline:2px dashed var(--ink);outline-offset:2px}
+.f{display:flex;gap:6px;flex-wrap:wrap}.f>*{flex:1}
+#log{flex:1;overflow:auto;border:2px solid var(--ink);padding:8px;overflow-wrap:anywhere;white-space:pre-wrap}
+textarea{width:100%;resize:none}
+summary{cursor:pointer}details>*{margin-top:6px}
+input{width:100%}
+</style>
+</head>
+<body>
+<div class="f"><button id="con">Conectar LoRa</button><span id="st" role="status">Sin conexión</span></div>
+<details id="kd"><summary>Clave compartida</summary>
+<input id="key" placeholder="Pegá la clave o generá una" autocomplete="off" spellcheck="false">
+<div class="f"><button id="gen">Generar</button><button id="copy">Copiar</button><button id="save">Usar clave</button></div>
+</details>
+<details><summary>Modo manual (sin radio)</summary>
+<input id="pkt" placeholder="Paquete cifrado" spellcheck="false">
+<div class="f"><button id="dec">Descifrar paquete</button></div>
+</details>
+<div id="log" aria-live="polite"></div>
+<textarea id="msg" rows="3" maxlength="150" placeholder="Mensaje"></textarea>
+<div class="f"><span id="n">0/150</span><button id="send">Enviar</button></div>
+<script>
+const $=id=>document.getElementById(id);
+const SVC='6e400001-b5a3-f393-e0a9-e50e24dcca9e',RX='6e400002-b5a3-f393-e0a9-e50e24dcca9e',TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+let key=null,rx=null,buf=[],last=0,queue=Promise.resolve();
+const seen=new Set();
+const b64=u=>btoa(String.fromCharCode(...u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+function log(t){$('log').textContent+=new Date().toTimeString().slice(0,5)+' '+t+'\n';$('log').scrollTop=1e9}
+async function useKey(){
+  try{
+    const s=$('key').value.trim(),raw=unb64(s);
+    if(raw.length!==32)throw 0;
+    key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']);
+    try{localStorage.setItem('k',s)}catch{}
+    log('* Clave activa');$('kd').open=false;
+  }catch{key=null;log('* Clave inválida. Copiala completa (43 caracteres).')}
+}
+async function receive(p){
+  if(!key)return log('* Llegó un mensaje. Cargá la clave y pedí que lo reenvíen.');
+  try{
+    if(p[0]!==1)throw 0;
+    const iv=p.slice(1,13),id=b64(iv);
+    const t=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,p.slice(13));
+    if(seen.has(id))return;
+    seen.add(id);log('< '+new TextDecoder().decode(t));
+  }catch{log('* Paquete ilegible: otra clave o datos dañados')}
+}
+$('gen').onclick=()=>{$('key').value=b64(crypto.getRandomValues(new Uint8Array(32)));useKey()};
+$('save').onclick=useKey;
+$('copy').onclick=()=>navigator.clipboard.writeText($('key').value).then(()=>log('* Clave copiada'),()=>log('* No se pudo copiar'));
+$('dec').onclick=()=>{try{receive(unb64($('pkt').value.trim()))}catch{log('* Paquete inválido')}};
+$('msg').oninput=()=>$('n').textContent=$('msg').value.length+'/150';
+$('send').onclick=async()=>{
+  const text=$('msg').value.trim();
+  if(!text)return;
+  if(!key){$('kd').open=true;return log('* Primero cargá una clave')}
+  const data=new TextEncoder().encode(text);
+  if(data.length>220)return log('* Demasiados emojis o símbolos para un paquete LoRa. Acortalo.');
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const enc=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},key,data));
+  const p=new Uint8Array([1,...iv,...enc]);
+  seen.add(b64(iv));
+  if(rx){
+    const frame=new Uint8Array([p.length,...p]),ch=rx;
+    const job=queue.then(async()=>{for(let i=0;i<frame.length;i+=20)await ch.writeValueWithResponse(frame.slice(i,i+20))});
+    queue=job.catch(()=>{});
+    try{await job}catch{return log('* No se envió. Reconectá el equipo.')}
+    log('> '+text);
+  }else{$('pkt').value=b64(p);log('> '+text+'\n* Sin radio: copiá el paquete del modo manual')}
+  $('msg').value='';$('n').textContent='0/150';
+};
+$('con').onclick=async()=>{
+  if(!navigator.bluetooth)return log('* Este navegador no tiene Bluetooth web. Usá Chrome en Android.');
+  try{
+    const d=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}]});
+    d.ongattserverdisconnected=()=>{rx=null;$('st').textContent='Sin conexión'};
+    const s=await(await d.gatt.connect()).getPrimaryService(SVC);
+    const tx=await s.getCharacteristic(TX);
+    buf=[];
+    tx.addEventListener('characteristicvaluechanged',e=>{
+      if(Date.now()-last>2000)buf=[];
+      last=Date.now();
+      buf.push(...new Uint8Array(e.target.value.buffer));
+      while(buf.length&&buf.length>buf[0]){const f=buf.splice(0,buf[0]+1);receive(new Uint8Array(f.slice(1)))}
+    });
+    await tx.startNotifications();
+    rx=await s.getCharacteristic(RX);
+    $('st').textContent='Conectado a '+(d.name||'LoRa');
+  }catch(e){log('* No se conectó: '+e.message)}
+};
+try{const k=localStorage.getItem('k');if(k){$('key').value=k;useKey()}else $('kd').open=true}catch{}
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
